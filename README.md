@@ -54,7 +54,8 @@ PDF / DOCX Upload ──▶ Azure Blob Storage (guidelines-raw/)
 
 1. **Clone & Login**:
    ```powershell
-   git clone <your-repo-url>
+   git clone https://github.com/musaddiq-vd/clinical-guideline-rag-v2.git
+   cd clinical-guideline-rag-v2
    az login
    az provider register --namespace Microsoft.Web --wait
    ```
