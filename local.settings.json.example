@@ -1,0 +1,20 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AZURE_STORAGE_CONNECTION_STRING": "<storage-connection-string>",
+    "BLOB_RAW_CONTAINER": "guidelines-raw",
+    "BLOB_PROCESSED_CONTAINER": "guidelines-processed",
+    "DOCUMENT_INTELLIGENCE_ENDPOINT": "https://di-guideline-rag-v2-gravity.cognitiveservices.azure.com/",
+    "DOCUMENT_INTELLIGENCE_KEY": "<di-key>",
+    "AZURE_SEARCH_ENDPOINT": "https://srch-guideline-rag-v2-gravity.search.windows.net",
+    "AZURE_SEARCH_ADMIN_KEY": "<search-admin-key>",
+    "AZURE_SEARCH_INDEX": "cles-v2",
+    "AZURE_OPENAI_ENDPOINT": "https://aoai-guideline-rag-v2-gravity.openai.azure.com/",
+    "AZURE_OPENAI_API_KEY": "<aoai-key>",
+    "AZURE_OPENAI_API_VERSION": "2024-10-21",
+    "AZURE_OPENAI_CHAT_DEPLOYMENT": "gpt-5.4-mini",
+    "AZURE_OPENAI_EMBEDDING_DEPLOYMENT": "text-embedding-3-small"
+  }
+}

@@ -1,0 +1,537 @@
+"""In-memory cloud ingestion pipeline (Blob -> DI -> OpenAI -> Azure AI Search) and retrieval."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+from dataclasses import dataclass
+
+from azure.ai.documentintelligence.models import DocumentContentFormat
+from azure.search.documents.indexes.models import (
+    HnswAlgorithmConfiguration,
+    SearchField,
+    SearchFieldDataType,
+    SearchIndex,
+    VectorSearch,
+    VectorSearchProfile,
+)
+from azure.search.documents.models import VectorizedQuery
+from pydantic import BaseModel, Field
+
+from app.config import (
+    CloudSettings,
+    get_blob_service,
+    get_di_client,
+    get_openai_client,
+    get_search_client,
+    get_search_index_client,
+    get_settings,
+)
+
+_FOOTER_PATTERNS = [
+    re.compile(r"DUMMY DOCUMENT\s*[–-]\s*FOR PROOF-OF-CONCEPT USE ONLY.*?(?:\n|$)", re.IGNORECASE),
+    re.compile(r"Page\s+\d+\s+of\s+\d+\s*(?:\d{1,2}/\d{1,2}/\d{4})?", re.IGNORECASE),
+    re.compile(r"<!--\s*Page(?:Footer|Header|Break).*?-->", re.IGNORECASE | re.DOTALL),
+]
+_MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
+_NUMBERED_SECTION_RE = re.compile(r"^(\d+(?:\.\d+)?\.?\s+[A-Z][^\n]{2,80})$")
+_ALLCAPS_SECTION_RE = re.compile(r"^([A-Z][A-Z0-9\s/&(),\-]{3,70}):?\s*$")
+_KNOWN_SECTION_RE = re.compile(
+    r"^(Performance measures.*|Clinical Indicators.*|Disposition|Follow[- ]?up|Monitoring)\s*:?\s*$",
+    re.IGNORECASE,
+)
+_TABLE_NOTE_RE = re.compile(
+    r"^(?:Note:|Notes:|Source:|Legend:|Total\s+score|PRAM\s+total\s+score|Predicted\s+values|\*[A-Za-z]|[†‡§])",
+    re.IGNORECASE,
+)
+_SKIP_SECTIONS = {
+    "SEARCH METHODS", "METHODOLOGY", "REFERENCES", "BIBLIOGRAPHY", "DOCUMENT CONTROL",
+    "APPENDICES", "APPENDIX", "ACKNOWLEDGEMENT", "ACKNOWLEDGMENTS", "AUTHORS",
+    "CONFLICT OF INTEREST", "FUNDING",
+}
+_SCOPE_SECTIONS = {
+    "FRONT MATTER", "BACKGROUND", "INTRODUCTION", "PURPOSE", "OBJECTIVE", "OBJECTIVES",
+    "SCOPE", "TARGET POPULATION", "TARGET USERS", "INCLUSION", "EXCLUSION",
+    "DEFINITION", "DEFINITIONS",
+}
+
+
+class GuidelineMetadata(BaseModel):
+    guideline_id: str
+    title: str
+    version: str = "1"
+    status: str = "APPROVED"
+    issue_date: str = ""
+    revision_date: str = ""
+    target_population: str
+    min_age_months: int | None = None
+    max_age_months: int | None = None
+    exclusions: list[str] = Field(default_factory=list)
+    care_settings: list[str] = Field(default_factory=list)
+    conditions: list[str] = Field(default_factory=list)
+
+
+class PatientContext(BaseModel):
+    age_months: int
+    setting: str
+    chief_complaint: str
+    clinical_findings: str = ""
+    comorbidities: list[str] = Field(default_factory=list)
+    question: str = ""
+
+
+class EligibilityEvaluation(BaseModel):
+    guideline_id: str
+    guideline_title: str
+    is_eligible: bool
+    eligibility_reason: str
+    applicable_rules: list[str] = Field(default_factory=list)
+    warnings_or_contraindications: list[str] = Field(default_factory=list)
+    cited_sections: list[str] = Field(default_factory=list)
+
+
+@dataclass
+class CloudChunk:
+    chunk_id: str
+    guideline_id: str
+    title: str
+    version: str
+    status: str
+    issue_date: str
+    revision_date: str
+    section_path: str
+    chunk_type: str
+    care_settings: list[str]
+    conditions: list[str]
+    min_age_months: int | None
+    max_age_months: int | None
+    exclusions_text: str
+    content: str
+
+
+def _strip_headers_and_footers(markdown: str, result) -> str:
+    remove_ranges: list[tuple[int, int]] = []
+    if getattr(result, "paragraphs", None):
+        for para in result.paragraphs:
+            if getattr(para, "role", None) in ("pageHeader", "pageFooter", "pageNumber") and para.spans:
+                for span in para.spans:
+                    remove_ranges.append((span.offset, span.offset + span.length))
+    if remove_ranges:
+        remove_ranges.sort(key=lambda r: r[0], reverse=True)
+        chars = list(markdown)
+        for start, end in remove_ranges:
+            if 0 <= start < end <= len(chars):
+                del chars[start:end]
+        markdown = "".join(chars)
+    for pat in _FOOTER_PATTERNS:
+        markdown = pat.sub("", markdown)
+    return re.sub(r"\n{3,}", "\n\n", markdown).strip()
+
+
+def extract_markdown_from_bytes(file_bytes: bytes, s: CloudSettings) -> tuple[str, int]:
+    client = get_di_client(s)
+    poller = client.begin_analyze_document(
+        model_id="prebuilt-layout",
+        body=io.BytesIO(file_bytes),
+        output_content_format=DocumentContentFormat.MARKDOWN,
+    )
+    result = poller.result()
+    clean_md = _strip_headers_and_footers(result.content or "", result)
+    pages = len(result.pages) if getattr(result, "pages", None) else 0
+    return clean_md, pages
+
+
+def extract_metadata(markdown: str, s: CloudSettings) -> GuidelineMetadata:
+    client = get_openai_client(s)
+    head = markdown[:6000]
+    tail = markdown[-2500:] if len(markdown) > 6000 else ""
+    excerpt = f"--- FRONT MATTER ---\n{head}\n\n--- TAIL / DOCUMENT CONTROL ---\n{tail}"
+    resp = client.beta.chat.completions.parse(
+        model=s.aoai_chat_deployment,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Extract structured metadata and eligibility criteria from the clinical guideline markdown. "
+                    "Convert age cutoffs to months (e.g. '>12 months' -> min_age_months: 13)."
+                ),
+            },
+            {"role": "user", "content": excerpt},
+        ],
+        response_format=GuidelineMetadata,
+        temperature=0,
+    )
+    parsed = resp.choices[0].message.parsed
+    if parsed is None:
+        raise RuntimeError("Failed to parse GuidelineMetadata")
+    return parsed
+
+
+def _classify_section(title: str) -> str | None:
+    upper = title.upper()
+    if any(r in upper for r in _SKIP_SECTIONS):
+        return None
+    if any(sc in upper for sc in _SCOPE_SECTIONS):
+        return "scope"
+    if "DISPOSITION" in upper or "DISCHARGE" in upper or "ADMISSION" in upper:
+        return "disposition"
+    if "PERFORMANCE" in upper or "INDICATOR" in upper or "AUDITABLE" in upper or "AUDIT" in upper:
+        return "kpi"
+    return "clinical_rule"
+
+
+def _is_major_heading(line: str) -> str | None:
+    st = line.strip()
+    if not st or "|" in st:
+        return None
+    if m := _KNOWN_SECTION_RE.match(st):
+        return m.group(1).strip().rstrip(":")
+    if m := _ALLCAPS_SECTION_RE.match(st):
+        cand = m.group(1).strip().rstrip(":")
+        if len(cand) >= 5 and any(c.isalpha() for c in cand):
+            return cand
+    if m := _NUMBERED_SECTION_RE.match(st):
+        if not re.match(r"^\d+\.\d+\.\d+", st):
+            return m.group(1).strip()
+    if m := _MD_HEADING_RE.match(st):
+        lvl, text = len(m.group(1)), m.group(2).strip().rstrip(":")
+        if "☒" in text or text.startswith(("·", "•", "-", "*")):
+            return None
+        if lvl <= 2 or _ALLCAPS_SECTION_RE.match(text) or _NUMBERED_SECTION_RE.match(text):
+            return text
+    return None
+
+
+def _split_sections(markdown: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    title, buf = "Front Matter", []
+
+    def flush() -> None:
+        t = "\n".join(buf).strip()
+        if t:
+            sections.append((title, t))
+        buf.clear()
+
+    for line in markdown.splitlines():
+        if heading := _is_major_heading(line):
+            flush()
+            title = heading
+            continue
+        buf.append(line)
+    flush()
+    return sections
+
+
+def _extract_blocks(body: str, large_table_threshold: int = 900) -> list[tuple[str, str]]:
+    blocks: list[tuple[str, str]] = []
+    lines = body.splitlines()
+    i, tbuf = 0, []
+
+    def flush_t() -> None:
+        t = "\n".join(tbuf).strip()
+        if t:
+            blocks.append(("text", t))
+        tbuf.clear()
+
+    while i < len(lines):
+        st = lines[i].strip()
+        is_pipe = st.startswith("|") and "|" in st[1:]
+        is_html = "<table" in st.lower()
+        if is_pipe or is_html:
+            tbl = [lines[i]]
+            i += 1
+            if is_pipe:
+                while i < len(lines) and (
+                    lines[i].strip().startswith("|") or _TABLE_NOTE_RE.match(lines[i].strip())
+                ):
+                    tbl.append(lines[i])
+                    i += 1
+            else:
+                while i < len(lines) and "</table>" not in lines[i - 1].lower():
+                    tbl.append(lines[i])
+                    i += 1
+                while i < len(lines) and _TABLE_NOTE_RE.match(lines[i].strip()):
+                    tbl.append(lines[i])
+                    i += 1
+            tbl_text = "\n".join(tbl).strip()
+            if len(tbl_text) >= large_table_threshold:
+                flush_t()
+                blocks.append(("table", tbl_text))
+            else:
+                tbuf.append(tbl_text)
+            continue
+        tbuf.append(lines[i])
+        i += 1
+    flush_t()
+    return blocks
+
+
+def chunk_guideline(markdown: str, meta: GuidelineMetadata, max_chars: int = 4500) -> list[CloudChunk]:
+    raw_sections: list[tuple[str, str, str]] = []
+    for title, body in _split_sections(markdown):
+        ctype = _classify_section(title)
+        if ctype is not None:
+            raw_sections.append((title, ctype, body))
+
+    merged: list[tuple[str, str, str]] = []
+    for title, ctype, body in raw_sections:
+        if merged:
+            pt, ptype, pbody = merged[-1]
+            both_scope = ptype == "scope" and ctype == "scope"
+            prev_tiny = len(pbody) < 600 and ptype != "scope"
+            curr_kpi = ctype == "kpi" and ptype == "disposition"
+            if (both_scope or prev_tiny or curr_kpi) and (
+                len(pbody) + len(body) + len(title) + 10 <= max_chars
+            ):
+                new_t = "Scope, Target Population & Exclusions" if both_scope else (
+                    f"{pt} + {title}" if pt != title else pt
+                )
+                merged[-1] = (new_t, ptype if not prev_tiny else ctype, f"{pbody}\n\n## {title}\n{body}")
+                continue
+        merged.append((title, ctype, body))
+
+    chunks: list[CloudChunk] = []
+    excl_str = "; ".join(meta.exclusions)
+    cond_str = ", ".join(meta.conditions) if meta.conditions else meta.title
+    ver_tag = re.sub(r"[^A-Za-z0-9_-]", "_", meta.version.strip() or "1")
+    idx = 0
+
+    def add(sec_path: str, ctype: str, body: str) -> None:
+        nonlocal idx
+        idx += 1
+        breadcrumb = (
+            f"[{meta.guideline_id} | v{meta.version} | Issue: {meta.issue_date} | "
+            f"Revision: {meta.revision_date} | {meta.title} | Conditions: {cond_str} | "
+            f"Target: {meta.target_population} | Exclusions: {excl_str or 'None'}]\n"
+            f"Section: {sec_path}\n"
+        )
+        chunks.append(
+            CloudChunk(
+                chunk_id=f"{meta.guideline_id}_v{ver_tag}_{idx:03d}",
+                guideline_id=meta.guideline_id,
+                title=meta.title,
+                version=meta.version,
+                status=meta.status,
+                issue_date=meta.issue_date,
+                revision_date=meta.revision_date,
+                section_path=sec_path,
+                chunk_type=ctype,
+                care_settings=meta.care_settings,
+                conditions=meta.conditions,
+                min_age_months=meta.min_age_months,
+                max_age_months=meta.max_age_months,
+                exclusions_text=excl_str,
+                content=f"{breadcrumb}{body.strip()}",
+            )
+        )
+
+    for title, ctype, body in merged:
+        for kind, text in _extract_blocks(body):
+            if kind == "table":
+                add(f"{title} (Reference Table)", "table", text)
+            elif len(text) <= max_chars:
+                add(title, ctype, text)
+            else:
+                parts = re.split(r"(?m)(?=^(?:•|-|\*|\d+\.)\s+)", text)
+                if len(parts) <= 1:
+                    parts = text.split("\n\n")
+                if len(parts) <= 1:
+                    parts = re.split(r"(?<=[.!?])\s+", text)
+                cur = ""
+                for p in parts:
+                    p = p.strip()
+                    if not p:
+                        continue
+                    if cur and len(cur) + len(p) + 1 > max_chars:
+                        add(title, ctype, cur)
+                        cur = p
+                    else:
+                        cur = f"{cur}\n{p}" if cur else p
+                if cur.strip():
+                    add(title, ctype, cur)
+    return chunks
+
+
+def ensure_index(s: CloudSettings | None = None) -> None:
+    cfg = s or get_settings()
+    fields = [
+        SearchField(name="chunk_id", type=SearchFieldDataType.String, key=True, filterable=True),
+        SearchField(name="guideline_id", type=SearchFieldDataType.String, filterable=True, facetable=True),
+        SearchField(name="title", type=SearchFieldDataType.String, searchable=True),
+        SearchField(name="version", type=SearchFieldDataType.String, filterable=True, facetable=True),
+        SearchField(name="status", type=SearchFieldDataType.String, filterable=True),
+        SearchField(name="issue_date", type=SearchFieldDataType.String, filterable=True),
+        SearchField(name="revision_date", type=SearchFieldDataType.String, filterable=True),
+        SearchField(name="section_path", type=SearchFieldDataType.String, searchable=True, filterable=True),
+        SearchField(name="chunk_type", type=SearchFieldDataType.String, filterable=True, facetable=True),
+        SearchField(name="care_settings", type=SearchFieldDataType.Collection(SearchFieldDataType.String), filterable=True, facetable=True),
+        SearchField(name="conditions", type=SearchFieldDataType.Collection(SearchFieldDataType.String), searchable=True, filterable=True),
+        SearchField(name="min_age_months", type=SearchFieldDataType.Int32, filterable=True),
+        SearchField(name="max_age_months", type=SearchFieldDataType.Int32, filterable=True),
+        SearchField(name="exclusions_text", type=SearchFieldDataType.String, searchable=True),
+        SearchField(name="content", type=SearchFieldDataType.String, searchable=True),
+        SearchField(
+            name="content_vector",
+            type=SearchFieldDataType.Collection(SearchFieldDataType.Single),
+            searchable=True,
+            vector_search_dimensions=cfg.embedding_dimensions,
+            vector_search_profile_name="hnsw-profile",
+        ),
+    ]
+    vs = VectorSearch(
+        algorithms=[HnswAlgorithmConfiguration(name="hnsw-algo")],
+        profiles=[VectorSearchProfile(name="hnsw-profile", algorithm_configuration_name="hnsw-algo")],
+    )
+    get_search_index_client(cfg).create_or_update_index(
+        SearchIndex(name=cfg.search_index, fields=fields, vector_search=vs)
+    )
+
+
+def _embed(texts: list[str], cfg: CloudSettings) -> list[list[float]]:
+    resp = get_openai_client(cfg).embeddings.create(
+        model=cfg.aoai_embedding_deployment, input=texts, dimensions=cfg.embedding_dimensions
+    )
+    return [d.embedding for d in resp.data]
+
+
+def ingest_bytes(
+    blob_name: str, raw_bytes: bytes, settings: CloudSettings | None = None
+) -> dict:
+    """Process in-memory PDF/DOCX bytes -> cache artifacts in Blob -> upsert to Search."""
+    cfg = settings or get_settings()
+    blob_svc = get_blob_service(cfg)
+
+    markdown, page_count = extract_markdown_from_bytes(raw_bytes, cfg)
+    meta = extract_metadata(markdown, cfg)
+    chunks = chunk_guideline(markdown, meta)
+
+    # Cache processed markdown & metadata in processed Blob container
+    prefix = f"{meta.guideline_id}/v{meta.version}"
+    blob_svc.get_blob_client(cfg.processed_container, f"{prefix}/extracted.md").upload_blob(
+        markdown.encode("utf-8"), overwrite=True
+    )
+    blob_svc.get_blob_client(cfg.processed_container, f"{prefix}/metadata.json").upload_blob(
+        meta.model_dump_json(indent=2).encode("utf-8"), overwrite=True
+    )
+
+    ensure_index(cfg)
+    vectors = _embed([c.content for c in chunks], cfg)
+    docs = [
+        {
+            "chunk_id": c.chunk_id,
+            "guideline_id": c.guideline_id,
+            "title": c.title,
+            "version": c.version,
+            "status": c.status,
+            "issue_date": c.issue_date,
+            "revision_date": c.revision_date,
+            "section_path": c.section_path,
+            "chunk_type": c.chunk_type,
+            "care_settings": c.care_settings,
+            "conditions": c.conditions,
+            "min_age_months": c.min_age_months,
+            "max_age_months": c.max_age_months,
+            "exclusions_text": c.exclusions_text,
+            "content": c.content,
+            "content_vector": vec,
+        }
+        for c, vec in zip(chunks, vectors)
+    ]
+    res = get_search_client(cfg).merge_or_upload_documents(documents=docs)
+    uploaded = sum(1 for r in res if r.succeeded)
+    return {
+        "blob_name": blob_name,
+        "guideline_id": meta.guideline_id,
+        "version": meta.version,
+        "pages": page_count,
+        "chunks_created": len(chunks),
+        "chunks_uploaded": uploaded,
+        "processed_blob_prefix": f"{cfg.processed_container}/{prefix}",
+    }
+
+
+def ingest_blob(blob_name: str, settings: CloudSettings | None = None) -> dict:
+    """Download raw PDF/DOCX from Blob and pass bytes to ingest_bytes."""
+    cfg = settings or get_settings()
+    raw_bytes = (
+        get_blob_service(cfg)
+        .get_blob_client(cfg.raw_container, blob_name)
+        .download_blob()
+        .readall()
+    )
+    return ingest_bytes(blob_name, raw_bytes, settings=cfg)
+
+
+def evaluate_patient(
+    patient: PatientContext, top_k: int = 15, settings: CloudSettings | None = None
+) -> dict:
+    cfg = settings or get_settings()
+    query_text = (
+        f"{patient.chief_complaint}. {patient.clinical_findings}. "
+        f"Setting: {patient.setting}. {patient.question}"
+    ).strip()
+    query_vec = _embed([query_text], cfg)[0]
+
+    odata_filter = (
+        "status eq 'APPROVED' and chunk_type ne 'reference' "
+        f"and (min_age_months eq null or min_age_months le {patient.age_months}) "
+        f"and (max_age_months eq null or max_age_months ge {patient.age_months})"
+    )
+
+    chunks = list(
+        get_search_client(cfg).search(
+            search_text=query_text,
+            vector_queries=[
+                VectorizedQuery(vector=query_vec, k_nearest_neighbors=top_k, fields="content_vector")
+            ],
+            filter=odata_filter,
+            top=top_k,
+        )
+    )
+    if not chunks:
+        return {
+            "patient": patient.model_dump(),
+            "retrieved_chunks": [],
+            "evaluation": EligibilityEvaluation(
+                guideline_id="NONE",
+                guideline_title="No eligible guideline matched",
+                is_eligible=False,
+                eligibility_reason=f"No approved guideline matched age ({patient.age_months}m).",
+            ).model_dump(),
+        }
+
+    blocks = [
+        f"[{c['chunk_id']} | v{c.get('version', '?')} | type={c['chunk_type']} | section={c['section_path']}]\n{c['content']}"
+        for c in chunks
+    ]
+    resp = get_openai_client(cfg).beta.chat.completions.parse(
+        model=cfg.aoai_chat_deployment,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a clinical guideline eligibility & rule evaluator. "
+                    "Check Target Population and Exclusions in chunk headers against patient age_months "
+                    "and comorbidities. If any exclusion matches, set is_eligible=false and leave rules empty. "
+                    "Otherwise extract exact applicable rules, doses, tables, and citations."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"PATIENT:\n{json.dumps(patient.model_dump(), indent=2)}\n\nCHUNKS:\n"
+                + "\n\n---\n\n".join(blocks),
+            },
+        ],
+        response_format=EligibilityEvaluation,
+        temperature=0,
+    )
+    ev = resp.choices[0].message.parsed
+    return {
+        "patient": patient.model_dump(),
+        "retrieved_chunks": [
+            {"chunk_id": c["chunk_id"], "version": c.get("version"), "section_path": c["section_path"]}
+            for c in chunks
+        ],
+        "evaluation": ev.model_dump() if ev else None,
+    }
