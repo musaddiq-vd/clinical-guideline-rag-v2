@@ -182,7 +182,7 @@ def _classify_section(title: str) -> str | None:
 
 
 def _is_major_heading(line: str) -> str | None:
-    st = line.strip()
+    st = line.strip().replace(r"\.", ".")
     if not st or "|" in st:
         return None
     if m := _KNOWN_SECTION_RE.match(st):
@@ -300,12 +300,8 @@ def chunk_guideline(markdown: str, meta: GuidelineMetadata, max_chars: int = 450
     def add(sec_path: str, ctype: str, body: str) -> None:
         nonlocal idx
         idx += 1
-        breadcrumb = (
-            f"[{meta.guideline_id} | v{meta.version} | Issue: {meta.issue_date} | "
-            f"Revision: {meta.revision_date} | {meta.title} | Conditions: {cond_str} | "
-            f"Target: {meta.target_population} | Exclusions: {excl_str or 'None'}]\n"
-            f"Section: {sec_path}\n"
-        )
+        clean_body = re.sub(r"[☐☒]", "", body)
+        clean_body = re.sub(r"\n{3,}", "\n\n", clean_body).strip()
         chunks.append(
             CloudChunk(
                 chunk_id=f"{meta.guideline_id}_v{ver_tag}_{idx:03d}",
@@ -322,7 +318,7 @@ def chunk_guideline(markdown: str, meta: GuidelineMetadata, max_chars: int = 450
                 min_age_months=meta.min_age_months,
                 max_age_months=meta.max_age_months,
                 exclusions_text=excl_str,
-                content=f"{breadcrumb}{body.strip()}",
+                content=clean_body,
             )
         )
 
@@ -416,7 +412,8 @@ def ingest_bytes(
     )
 
     ensure_index(cfg)
-    vectors = _embed([c.content for c in chunks], cfg)
+    # Include title + section_path in vector embedding while keeping stored content clean
+    vectors = _embed([f"{c.title} | {c.section_path}\n{c.content}" for c in chunks], cfg)
     docs = [
         {
             "chunk_id": c.chunk_id,
@@ -502,7 +499,8 @@ def evaluate_patient(
         }
 
     blocks = [
-        f"[{c['chunk_id']} | v{c.get('version', '?')} | type={c['chunk_type']} | section={c['section_path']}]\n{c['content']}"
+        f"[{c['chunk_id']} | {c.get('title', '')} | v{c.get('version', '?')} | "
+        f"Section: {c['section_path']} | Exclusions: {c.get('exclusions_text', 'None')}]\n{c['content']}"
         for c in chunks
     ]
     resp = get_openai_client(cfg).beta.chat.completions.parse(
