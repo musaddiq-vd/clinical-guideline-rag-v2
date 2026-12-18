@@ -7,7 +7,13 @@ import logging
 import azure.functions as func
 
 from app.config import get_settings
-from app.pipeline import PatientContext, evaluate_patient, ingest_bytes
+from app.pipeline import (
+    AuditPatientContext,
+    PatientContext,
+    audit_patient,
+    evaluate_patient,
+    ingest_bytes,
+)
 
 app = func.FunctionApp()
 
@@ -48,6 +54,26 @@ def evaluate(req: func.HttpRequest) -> func.HttpResponse:
         )
     except Exception as exc:
         logging.exception("Evaluation failed")
+        return func.HttpResponse(
+            json.dumps({"error": str(exc)}),
+            status_code=400,
+            mimetype="application/json",
+        )
+
+
+@app.route(route="audit", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+def audit(req: func.HttpRequest) -> func.HttpResponse:
+    try:
+        body = req.get_json()
+        patient = AuditPatientContext(**body)
+        result = audit_patient(patient)
+        return func.HttpResponse(
+            json.dumps(result),
+            status_code=200,
+            mimetype="application/json",
+        )
+    except Exception as exc:
+        logging.exception("Compliance audit failed")
         return func.HttpResponse(
             json.dumps({"error": str(exc)}),
             status_code=400,

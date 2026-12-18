@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Literal
 
 from azure.ai.documentintelligence.models import DocumentContentFormat
 from azure.search.documents.indexes.models import (
@@ -533,3 +535,189 @@ def evaluate_patient(
         ],
         "evaluation": ev.model_dump() if ev else None,
     }
+
+
+class AuditPatientContext(PatientContext):
+    treatment_given: str = Field(
+        ..., description="Actual care, medications, labs, and disposition given to the patient"
+    )
+
+
+class GuidelineSelection(BaseModel):
+    guideline_id: str
+    guideline_title: str
+    version: str
+    is_eligible: bool
+    eligibility_reason: str
+
+
+class SectionAuditResult(BaseModel):
+    chunk_id: str
+    section_path: str
+    status: Literal["Compliant", "Deviation", "Not Applicable"]
+    compliant_items: list[str] = Field(default_factory=list)
+    deviations: list[str] = Field(default_factory=list)
+
+
+class ComplianceAuditReport(BaseModel):
+    guideline_id: str
+    guideline_title: str
+    version: str
+    is_eligible: bool
+    eligibility_reason: str
+    overall_status: Literal["Compliant", "Deviation Found", "Not Eligible"]
+    section_audits: list[SectionAuditResult] = Field(default_factory=list)
+
+
+def audit_patient(
+    patient: AuditPatientContext, settings: CloudSettings | None = None
+) -> dict:
+    """Section-by-section compliance & deviation audit for a patient + treatment_given."""
+    cfg = settings or get_settings()
+    search_client = get_search_client(cfg)
+    aoai = get_openai_client(cfg)
+
+    # 1. Discover matching guideline using OData age/status filter + hybrid search
+    query_text = f"{patient.chief_complaint}. {patient.clinical_findings}. Setting: {patient.setting}".strip()
+    query_vec = _embed([query_text], cfg)[0]
+    odata_filter = (
+        "status eq 'APPROVED' and chunk_type ne 'reference' "
+        f"and (min_age_months eq null or min_age_months le {patient.age_months}) "
+        f"and (max_age_months eq null or max_age_months ge {patient.age_months})"
+    )
+    candidates = list(
+        search_client.search(
+            search_text=query_text,
+            vector_queries=[
+                VectorizedQuery(vector=query_vec, k_nearest_neighbors=8, fields="content_vector")
+            ],
+            filter=odata_filter,
+            select=["guideline_id", "title", "version", "conditions", "exclusions_text"],
+            top=8,
+        )
+    )
+    if not candidates:
+        return {
+            "patient": patient.model_dump(),
+            "audit": ComplianceAuditReport(
+                guideline_id="NONE",
+                guideline_title="No matching guideline found",
+                version="",
+                is_eligible=False,
+                eligibility_reason=f"No approved guideline matched age ({patient.age_months}m).",
+                overall_status="Not Eligible",
+            ).model_dump(),
+        }
+
+    # Deduplicate candidate guidelines by guideline_id + version
+    unique_guides: dict[tuple[str, str], dict] = {}
+    for c in candidates:
+        key = (c["guideline_id"], str(c.get("version", "1")))
+        unique_guides.setdefault(key, c)
+
+    gate_resp = aoai.beta.chat.completions.parse(
+        model=cfg.aoai_chat_deployment,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Select the single best matching guideline for the patient's chief_complaint "
+                    "and verify patient age_months and comorbidities against exclusions_text. "
+                    "If ANY exclusion applies, set is_eligible=false."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"PATIENT:\n{json.dumps(patient.model_dump(), indent=2)}\n\n"
+                    f"CANDIDATE GUIDELINES:\n{json.dumps(list(unique_guides.values()), indent=2)}"
+                ),
+            },
+        ],
+        response_format=GuidelineSelection,
+        temperature=0,
+    )
+    sel = gate_resp.choices[0].message.parsed
+    if sel is None or not sel.is_eligible:
+        return {
+            "patient": patient.model_dump(),
+            "audit": ComplianceAuditReport(
+                guideline_id=sel.guideline_id if sel else "NONE",
+                guideline_title=sel.guideline_title if sel else "Unknown",
+                version=sel.version if sel else "",
+                is_eligible=False,
+                eligibility_reason=sel.eligibility_reason if sel else "Excluded.",
+                overall_status="Not Eligible",
+            ).model_dump(),
+        }
+
+    # 2. Fetch all clinical sections for the selected guideline_id + version
+    section_chunks = sorted(
+        list(
+            search_client.search(
+                search_text="*",
+                filter=(
+                    f"guideline_id eq '{sel.guideline_id}' and version eq '{sel.version}' "
+                    "and chunk_type ne 'scope' and chunk_type ne 'reference'"
+                ),
+                select=["chunk_id", "section_path", "chunk_type", "content"],
+                top=50,
+            )
+        ),
+        key=lambda d: d["chunk_id"],
+    )
+
+    # 3. Audit each section chunk independently in parallel (clean focused context per call)
+    patient_summary = json.dumps(patient.model_dump(), indent=2)
+
+    def _audit_one(chunk: dict) -> SectionAuditResult:
+        r = aoai.beta.chat.completions.parse(
+            model=cfg.aoai_chat_deployment,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a clinical compliance auditor. Compare ONLY the provided single guideline "
+                        "section against the patient's clinical_findings and treatment_given. "
+                        "Return status='Not Applicable' if this section does not apply to the patient's situation "
+                        "(e.g. Intubation/Mechanical Ventilation for a stable patient, or PEFR if <=6y/not relevant). "
+                        "Return status='Deviation' only when a clear recommended action was missed or contradicted, "
+                        "and status='Compliant' when care matches the section."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"PATIENT & TREATMENT GIVEN:\n{patient_summary}\n\n"
+                        f"GUIDELINE SECTION ({chunk['chunk_id']} | {chunk['section_path']}):\n{chunk['content']}"
+                    ),
+                },
+            ],
+            response_format=SectionAuditResult,
+            temperature=0,
+        )
+        parsed = r.choices[0].message.parsed
+        if parsed is None:
+            return SectionAuditResult(
+                chunk_id=chunk["chunk_id"],
+                section_path=chunk["section_path"],
+                status="Not Applicable",
+            )
+        parsed.chunk_id = chunk["chunk_id"]
+        parsed.section_path = chunk["section_path"]
+        return parsed
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(section_chunks)))) as pool:
+        audits = list(pool.map(_audit_one, section_chunks))
+
+    has_deviation = any(a.status == "Deviation" for a in audits)
+    report = ComplianceAuditReport(
+        guideline_id=sel.guideline_id,
+        guideline_title=sel.guideline_title,
+        version=sel.version,
+        is_eligible=True,
+        eligibility_reason=sel.eligibility_reason,
+        overall_status="Deviation Found" if has_deviation else "Compliant",
+        section_audits=audits,
+    )
+    return {"patient": patient.model_dump(), "audit": report.model_dump()}
