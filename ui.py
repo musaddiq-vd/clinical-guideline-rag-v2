@@ -102,7 +102,10 @@ with col_right:
                 "comorbidities": [c.strip() for c in comorb_str.split(",") if c.strip()],
                 "treatment_given": treatment_given,
             }
-            with st.spinner("Retrieving guideline sections & auditing in parallel..."):
+            with st.status("Running LangGraph Compliance Agent...", expanded=True) as status_box:
+                st.write("1. Fetching matching guideline & checking eligibility (`cles-v3`)...")
+                st.write("2. Fetching clinical sections & auditing deviations in parallel...")
+                st.write("3. Checking Reflector (Satisfied vs Re-Retrieve) & building report...")
                 try:
                     resp = requests.post(
                         api_url,
@@ -112,7 +115,9 @@ with col_right:
                     )
                     resp.raise_for_status()
                     st.session_state["last_result"] = resp.json()
+                    status_box.update(label="LangGraph Audit Complete", state="complete", expanded=False)
                 except Exception as exc:
+                    status_box.update(label="API Error", state="error", expanded=True)
                     st.error(f"API Error: {exc}")
 
     res = st.session_state.get("last_result")
@@ -127,6 +132,38 @@ with col_right:
             st.success(f"**Eligibility:** {audit['eligibility_reason']}")
         else:
             st.error(f"**Excluded:** {audit['eligibility_reason']}")
+
+        # Visual Connected Agent Execution Flow
+        steps_list = audit.get("agent_steps", [])
+        re_retrieved = any("re-retriev" in s.lower() and "0 new" not in s.lower() for s in steps_list)
+        sec_count = len(audit.get("section_audits", []))
+
+        st.markdown("#### Agent Execution Flow (LangGraph)")
+        f1, a1, f2, a2, f3, a3, f4 = st.columns([2.2, 0.4, 2.5, 0.4, 2.4, 0.4, 2.1])
+        with f1:
+            st.info(f"**1. Fetch Guideline**\n\n`{audit['guideline_id']}`\n\nEligible: {'Yes' if audit['is_eligible'] else 'No'}")
+        with a1:
+            st.markdown("<div style='text-align:center;padding-top:28px;font-size:20px;'>➜</div>", unsafe_allow_html=True)
+        with f2:
+            st.info(f"**2. Parallel Audit**\n\n`{sec_count}` sections\n\n`ThreadPoolExecutor`")
+        with a2:
+            st.markdown("<div style='text-align:center;padding-top:28px;font-size:20px;'>➜</div>", unsafe_allow_html=True)
+        with f3:
+            if re_retrieved:
+                st.warning("**3. Reflector Check**\n\nNot satisfied ↻\n\nRe-fetched & Re-audited")
+            else:
+                st.success("**3. Reflector Check**\n\nSatisfied ✓\n\nNo re-fetch needed")
+        with a3:
+            st.markdown("<div style='text-align:center;padding-top:28px;font-size:20px;'>➜</div>", unsafe_allow_html=True)
+        with f4:
+            if audit["overall_status"] == "Deviation Found":
+                st.error(f"**4. Response**\n\n`{audit['overall_status']}`")
+            elif audit["overall_status"] == "Compliant":
+                st.success(f"**4. Response**\n\n`{audit['overall_status']}`")
+            else:
+                st.warning(f"**4. Response**\n\n`{audit['overall_status']}`")
+
+        st.divider()
 
         for sec in audit.get("section_audits", []):
             status = sec["status"]
