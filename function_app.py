@@ -6,11 +6,11 @@ import json
 import logging
 import azure.functions as func
 
+from app.agent_graph import run_langgraph_audit
 from app.config import get_settings
 from app.pipeline import (
     AuditPatientContext,
     PatientContext,
-    audit_patient,
     evaluate_patient,
     ingest_bytes,
 )
@@ -66,7 +66,7 @@ def audit(req: func.HttpRequest) -> func.HttpResponse:
     try:
         body = req.get_json()
         patient = AuditPatientContext(**body)
-        result = audit_patient(patient)
+        result = run_langgraph_audit(patient)
         return func.HttpResponse(
             json.dumps(result),
             status_code=200,

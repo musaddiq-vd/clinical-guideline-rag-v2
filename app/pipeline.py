@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
+
+try:
+    import mlflow
+    _HAS_MLFLOW = True
+except ImportError:
+    mlflow = None
+    _HAS_MLFLOW = False
 
 from azure.ai.documentintelligence.models import DocumentContentFormat
 from azure.search.documents.indexes.models import (
@@ -567,15 +575,60 @@ class ComplianceAuditReport(BaseModel):
     eligibility_reason: str
     overall_status: Literal["Compliant", "Deviation Found", "Not Eligible"]
     section_audits: list[SectionAuditResult] = Field(default_factory=list)
+    agent_steps: list[str] = Field(default_factory=list)
+
+
+class ReflectionDecision(BaseModel):
+    is_satisfied: bool
+    reason: str
+    follow_up_query: str = ""
+
+
+_MLFLOW_INITIALIZED = False
+
+
+def _init_mlflow_if_configured() -> None:
+    """Enable MLflow OpenAI autologging only when MLFLOW_TRACKING_URI is configured."""
+    global _MLFLOW_INITIALIZED
+    if _MLFLOW_INITIALIZED or not _HAS_MLFLOW:
+        return
+    uri = os.getenv("MLFLOW_TRACKING_URI", "").strip()
+    if not uri:
+        return
+    mlflow.set_tracking_uri(uri)
+    if exp_id := os.getenv("MLFLOW_EXPERIMENT_ID", "").strip():
+        mlflow.set_experiment(experiment_id=exp_id)
+    elif exp_name := os.getenv("MLFLOW_EXPERIMENT_NAME", "").strip():
+        mlflow.set_experiment(exp_name)
+    mlflow.openai.autolog()
+    _MLFLOW_INITIALIZED = True
+
+
+def _trace_span(name: str):
+    """Decorator that wraps a function in mlflow.trace when MLflow is active."""
+    def decorator(fn):
+        if _HAS_MLFLOW:
+            return mlflow.trace(name=name)(fn)
+        return fn
+    return decorator
 
 
 def audit_patient(
-    patient: AuditPatientContext, settings: CloudSettings | None = None
+    patient: AuditPatientContext, settings: CloudSettings | None = None, max_iters: int = 2
 ) -> dict:
-    """Section-by-section compliance & deviation audit for a patient + treatment_given."""
+    """Agentic section-by-section compliance audit with reflection & re-retrieval."""
+    _init_mlflow_if_configured()
+    return _run_agentic_audit(patient, settings=settings, max_iters=max_iters)
+
+
+@_trace_span("agentic_compliance_audit")
+def _run_agentic_audit(
+    patient: AuditPatientContext, settings: CloudSettings | None = None, max_iters: int = 2
+) -> dict:
     cfg = settings or get_settings()
     search_client = get_search_client(cfg)
     aoai = get_openai_client(cfg)
+    agent_steps: list[str] = []
 
     # 1. Discover matching guideline using OData age/status filter + hybrid search
     query_text = f"{patient.chief_complaint}. {patient.clinical_findings}. Setting: {patient.setting}".strip()
@@ -606,10 +659,10 @@ def audit_patient(
                 is_eligible=False,
                 eligibility_reason=f"No approved guideline matched age ({patient.age_months}m).",
                 overall_status="Not Eligible",
+                agent_steps=["Step 1: OData + Hybrid Search returned 0 matching guidelines."],
             ).model_dump(),
         }
 
-    # Deduplicate candidate guidelines by guideline_id + version
     unique_guides: dict[tuple[str, str], dict] = {}
     for c in candidates:
         key = (c["guideline_id"], str(c.get("version", "1")))
@@ -648,8 +701,11 @@ def audit_patient(
                 is_eligible=False,
                 eligibility_reason=sel.eligibility_reason if sel else "Excluded.",
                 overall_status="Not Eligible",
+                agent_steps=[f"Step 1: Selected {sel.guideline_id if sel else 'NONE'} -> Not Eligible."],
             ).model_dump(),
         }
+
+    agent_steps.append(f"Step 1: Selected {sel.guideline_id} v{sel.version} (Eligible).")
 
     # 2. Fetch all clinical sections for the selected guideline_id + version
     section_chunks = sorted(
@@ -666,10 +722,12 @@ def audit_patient(
         ),
         key=lambda d: d["chunk_id"],
     )
+    seen_chunk_ids = {c["chunk_id"] for c in section_chunks}
+    agent_steps.append(f"Step 2: Fetched {len(section_chunks)} clinical sections for {sel.guideline_id}.")
 
-    # 3. Audit each section chunk independently in parallel (clean focused context per call)
     patient_summary = json.dumps(patient.model_dump(), indent=2)
 
+    @_trace_span("audit_single_section")
     def _audit_one(chunk: dict) -> SectionAuditResult:
         r = aoai.beta.chat.completions.parse(
             model=cfg.aoai_chat_deployment,
@@ -707,8 +765,73 @@ def audit_patient(
         parsed.section_path = chunk["section_path"]
         return parsed
 
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(section_chunks)))) as pool:
-        audits = list(pool.map(_audit_one, section_chunks))
+    def _audit_batch(chunks_to_audit: list[dict]) -> list[SectionAuditResult]:
+        if not chunks_to_audit:
+            return []
+        with ThreadPoolExecutor(max_workers=min(6, len(chunks_to_audit))) as pool:
+            return list(pool.map(_audit_one, chunks_to_audit))
+
+    audits = _audit_batch(section_chunks)
+    agent_steps.append(f"Step 3: Audited {len(audits)} sections in parallel.")
+
+    # 4. Agentic Reflection & Re-Retrieval Loop
+    for iteration in range(1, max_iters):
+        ref_resp = aoai.beta.chat.completions.parse(
+            model=cfg.aoai_chat_deployment,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a clinical audit quality reviewer. Review the patient context and the "
+                        "section audits performed so far. If all relevant clinical findings and treatments "
+                        "have been adequately evaluated, set is_satisfied=true. "
+                        "Only set is_satisfied=false and provide a targeted follow_up_query if there is a "
+                        "second condition, missing rule, or cross-referenced guideline needed from the search index."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"PATIENT:\n{patient_summary}\n\n"
+                        f"AUDITS SO FAR:\n{json.dumps([a.model_dump() for a in audits], indent=2)}"
+                    ),
+                },
+            ],
+            response_format=ReflectionDecision,
+            temperature=0,
+        )
+        decision = ref_resp.choices[0].message.parsed
+        if decision is None or decision.is_satisfied or not decision.follow_up_query.strip():
+            agent_steps.append(
+                f"Reflector (loop {iteration}): Satisfied — {decision.reason if decision else 'Complete'}."
+            )
+            break
+
+        agent_steps.append(
+            f"Reflector (loop {iteration}): Not satisfied ({decision.reason}) -> Re-retrieving '{decision.follow_up_query}'."
+        )
+        extra_vec = _embed([decision.follow_up_query], cfg)[0]
+        extra_chunks = [
+            c
+            for c in search_client.search(
+                search_text=decision.follow_up_query,
+                vector_queries=[
+                    VectorizedQuery(vector=extra_vec, k_nearest_neighbors=5, fields="content_vector")
+                ],
+                filter=odata_filter,
+                select=["chunk_id", "section_path", "chunk_type", "content"],
+                top=5,
+            )
+            if c["chunk_id"] not in seen_chunk_ids
+        ]
+        if not extra_chunks:
+            agent_steps.append(f"Loop {iteration}: No additional unseen chunks found; stopping.")
+            break
+
+        seen_chunk_ids.update(c["chunk_id"] for c in extra_chunks)
+        extra_audits = _audit_batch(extra_chunks)
+        audits.extend(extra_audits)
+        agent_steps.append(f"Loop {iteration}: Re-audited {len(extra_audits)} additional chunk(s).")
 
     has_deviation = any(a.status == "Deviation" for a in audits)
     report = ComplianceAuditReport(
@@ -719,5 +842,6 @@ def audit_patient(
         eligibility_reason=sel.eligibility_reason,
         overall_status="Deviation Found" if has_deviation else "Compliant",
         section_audits=audits,
+        agent_steps=agent_steps,
     )
     return {"patient": patient.model_dump(), "audit": report.model_dump()}
